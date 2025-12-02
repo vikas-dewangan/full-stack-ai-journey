@@ -1,11 +1,20 @@
-// backend/index.js (CommonJS)
-const express = require("express");
-const dotenv = require("dotenv");
-const cors = require("cors");
-const { OpenAI } = require("openai");
-const { MongoClient, ObjectId } = require("mongodb");
-
+// backend/index.js
+import express from "express";
+import dotenv from "dotenv";
 dotenv.config();
+import cors from "cors";
+
+import { MongoClient } from "mongodb";
+
+import { handleRuleBased } from "./components/handlers.js";
+import { callResponses } from "./components/openAI.js";
+import {
+  classifierPrompt,
+  promtToStore,
+  extractorPrompt,
+  systemPromptForChat,
+} from "./components/utils.js";
+import { callOllama } from "./components/ollama.js";
 
 if (!process.env.OPENAI_API_KEY) {
   console.error("FATAL: OPENAI_API_KEY missing in backend/.env");
@@ -17,7 +26,6 @@ if (!process.env.MONGODB_URI) {
 }
 
 const PORT = process.env.PORT || 5000;
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 
 const app = express();
 app.use(cors());
@@ -40,50 +48,6 @@ initDb().catch((err) => {
 // ephemeral conversation per-user
 const convoMap = {};
 
-// === Prompts (token-efficient) ===
-const classifierPrompt = (message) => `
-Decide if this message contains a long-term user fact worth saving (yes/no).
-Only answer: "yes" or "no".
-Message: "${message.replace(/"/g, '\\"')}"
-`.trim();
-
-const extractorPrompt = (message) => `
-Extract structured long-term user facts from this message.
-Return ONLY a JSON object.
-Possible keys: "name", "age", "dob", "location", "likes", "dislikes", "job".
-If a field is not present, do not include it.
-
-Message: "${message.replace(/"/g, '\\"')}"
-`.trim();
-
-const promtToStore = () => `
-You are a strict memory classifier.
-Return ONLY "yes" or "no".
-
-Return "YES" if the message contains **stable personal info** such as:
-- name
-- age
-- birthday
-- job / career
-- long-term preferences (likes, dislikes)
-- goals
-- relationship status
-- city or home location
-- education
-- long-term plans
-
-Return "NO" for:
-- greetings
-- short-term states: moods, current feelings
-- temporary context
-- questions without personal facts
-- random chat
-
-Do NOT add any extra words.
-`.trim()
-
-const systemPromptForChat = `You are an assistant. Use the "User Memory" lines to personalize responses.`;
-
 // helper: memory injection
 async function getMemoryInjection(userId) {
   const rows = await db.collection("ai_memories").find({ userId }).toArray();
@@ -94,29 +58,6 @@ async function getMemoryInjection(userId) {
     "\n---\n"
   );
 }
-
-// helper: openai call with retry
-async function callResponses(payload, retries = 2) {
-  let lastErr;
-  for (let i = 0; i <= retries; i++) {
-    try {
-      return await openai.responses.create(payload);
-    } catch (e) {
-      lastErr = e;
-      const status = e?.response?.status;
-      if (status === 429 || status >= 500) {
-        await new Promise((r) => setTimeout(r, 300 * (i + 1)));
-        continue;
-      }
-      throw e;
-    }
-  }
-  throw lastErr;
-}
-
-// =========================
-// 🚀 NEW LOGIC HERE
-// =========================
 
 // Detect if the user is asking for stored memory
 async function checkDirectMemoryAnswer(userId, message) {
@@ -157,6 +98,8 @@ async function checkDirectMemoryAnswer(userId, message) {
 app.post("/api/chat", async (req, res) => {
   const { userId = "default", message } = req.body || {};
   if (!message) return res.status(400).json({ error: "message required" });
+  const type = "llama"; // "openai" | "llama"
+  let wantsExtract = false;
 
   try {
     if (!convoMap[userId]) convoMap[userId] = [];
@@ -175,54 +118,98 @@ app.post("/api/chat", async (req, res) => {
       });
     }
 
+    // Step 1b: RULE-BASED HANDLERS (math, conversions, date/time, recall, greetings)
+    const ruleResult = await handleRuleBased(userId, message);
+    if (ruleResult) {
+      convoMap[userId].push({ role: "assistant", content: ruleResult.reply });
+      return res.json({
+        reply: ruleResult.reply,
+        from: ruleResult.from || "rule",
+      });
+    }
+
     // -----------------------------------
     // Step 2: Classifier (cheap call)
     // -----------------------------------
-    const classifierResp = await callResponses({
-      model: "gpt-4o-mini",
-      input: [
-        { role: "system", content: promtToStore() },
-        { role: "user", content: classifierPrompt(message) },
-      ],
-      max_output_tokens: 32,
-    });
+    if (type === "openai") {
+      const classifierResp = await callResponses({
+        model: "gpt-4o-mini",
+        input: [
+          { role: "system", content: promtToStore() },
+          { role: "user", content: classifierPrompt(message) },
+        ],
+        max_output_tokens: 32,
+      });
+      const classifierText =
+        (classifierResp.output_text || "")
+          .trim()
+          .toLowerCase()
+          .split(/\s+/)[0] || "";
+      wantsExtract = classifierText === "yes";
+    } else {
+      const classifierPromptText =
+        promtToStore() + "\n\nMessage: " + message + "\nAnswer only yes or no.";
 
-    const classifierText =
-      (classifierResp.output_text || "").trim().toLowerCase().split(/\s+/)[0] ||
-      "";
-    const wantsExtract = classifierText === "yes";
+      const classifierText = (await callOllama(classifierPromptText))
+        .toLowerCase()
+        .trim();
+
+      wantsExtract = classifierText.startsWith("yes");
+    }
 
     // -----------------------------------
     // Step 3: Extraction (only if needed)
     // -----------------------------------
+
     if (wantsExtract) {
-      try {
-        const extractResp = await callResponses({
-          model: "gpt-4o-mini",
-          input: [
-            { role: "system", content: "Extract a single JSON memory." },
-            { role: "user", content: extractorPrompt(message) },
-          ],
-          max_output_tokens: 120,
-        });
+      if (type === "openai") {
+        try {
+          const extractResp = await callResponses({
+            model: "gpt-4o-mini",
+            input: [
+              { role: "system", content: "Extract a single JSON memory." },
+              { role: "user", content: extractorPrompt(message) },
+            ],
+            max_output_tokens: 120,
+          });
 
-        let extractedJSON = (extractResp.output_text || "").trim();
-        const firstJson = extractedJSON.match(/\{[\s\S]*\}/);
-        if (firstJson) extractedJSON = firstJson[0];
+          let extractedJSON = (extractResp.output_text || "").trim();
+          const firstJson = extractedJSON.match(/\{[\s\S]*\}/);
+          if (firstJson) extractedJSON = firstJson[0];
 
-        const parsed = JSON.parse(extractedJSON);
-        const coll = db.collection("ai_memories");
+          const parsed = JSON.parse(extractedJSON);
+          const coll = db.collection("ai_memories");
 
-        for (const [key, value] of Object.entries(parsed)) {
-          if (!value) continue;
-          await coll.updateOne(
-            { userId, key },
-            { $set: { userId, key, value, updatedAt: new Date() } },
-            { upsert: true }
-          );
+          for (const [key, value] of Object.entries(parsed)) {
+            if (!value) continue;
+            await coll.updateOne(
+              { userId, key },
+              { $set: { userId, key, value, updatedAt: new Date() } },
+              { upsert: true }
+            );
+          }
+        } catch (e) {
+          console.warn("Extraction failed:", e.message);
         }
-      } catch (e) {
-        console.warn("Extraction failed:", e.message);
+      } else {
+        const extractPromptText = extractorPrompt(message);
+
+        const extractedText = await callOllama(extractPromptText);
+
+        const jsonMatch = extractedText.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]);
+
+          const coll = db.collection("ai_memories");
+
+          for (const [key, value] of Object.entries(parsed)) {
+            await coll.updateOne(
+              { userId, key },
+              { $set: { userId, key, value, updatedAt: new Date() } },
+              { upsert: true }
+            );
+          }
+        }
       }
     }
 
@@ -241,19 +228,35 @@ app.post("/api/chat", async (req, res) => {
     }
     for (const m of history) inputs.push(m);
 
-    // -----------------------------------
-    // Step 6: OpenAI chat call
-    // -----------------------------------
-    const chatResp = await callResponses({
-      model: "gpt-4o-mini",
-      input: inputs,
-      max_output_tokens: 400,
-    });
+    //chat call
+    let assistantText = "";
 
-    const assistantText = (chatResp.output_text || "").trim();
+    if (type === "openai") {
+      const chatResp = await callResponses({
+        model: "gpt-4o-mini",
+        input: inputs,
+        max_output_tokens: 400,
+      });
+      assistantText = (chatResp.output_text || "").trim();
+    } else {
+      let finalPrompt = systemPromptForChat + "\n";
+
+      if (memoryInjection) finalPrompt += memoryInjection;
+
+      finalPrompt += "\nConversation:\n";
+
+      for (const m of history) {
+        finalPrompt += `${m.role.toUpperCase()}: ${m.content}\n`;
+      }
+
+      finalPrompt += `USER: ${message}\nASSISTANT:`;
+
+      assistantText = await callOllama(finalPrompt);
+    }
+
     convoMap[userId].push({ role: "assistant", content: assistantText });
 
-    res.json({ reply: assistantText, from: "openai" });
+    res.json({ reply: assistantText, from: type });
   } catch (err) {
     console.error("CHAT ERROR:", err?.response?.data || err.message || err);
     res.status(500).json({ error: "chat_error", detail: err?.message || "" });
@@ -268,18 +271,21 @@ app.post("/api/reset", (req, res) => {
   res.json({ ok: true, message: "Conversation reset. Memories are intact." });
 });
 
-
 // POST /api/forget { userId, key }
 // Deletes a single memory field (name / age / location etc)
 app.post("/api/forget", async (req, res) => {
   const { userId = "default", key } = req.body || {};
 
   if (!key) {
-    return res.status(400).json({ error: "key required. Example: name, age, location" });
+    return res
+      .status(400)
+      .json({ error: "key required. Example: name, age, location" });
   }
 
   try {
-    const result = await db.collection("ai_memories").deleteOne({ userId, key });
+    const result = await db
+      .collection("ai_memories")
+      .deleteOne({ userId, key });
 
     if (result.deletedCount === 0) {
       return res.json({ ok: false, message: "Memory not found." });
@@ -291,7 +297,6 @@ app.post("/api/forget", async (req, res) => {
     res.status(500).json({ error: "failed" });
   }
 });
-
 
 // POST /api/delete-account { userId }
 // Deletes ALL persistent memories + ephemeral conversation
@@ -312,8 +317,7 @@ app.post("/api/delete-account", async (req, res) => {
   }
 });
 
-
-// GET /api/memories?userId=... 
+// GET /api/memories?userId=...
 // Returns all stored long-term memories (structured)
 app.get("/api/memories", async (req, res) => {
   const userId = req.query.userId || "default";
@@ -332,3 +336,6 @@ app.get("/api/memories", async (req, res) => {
   }
 });
 
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
+});
